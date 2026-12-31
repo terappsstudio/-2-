@@ -237,9 +237,10 @@ button:disabled{opacity:.55;cursor:not-allowed}
         <div><label for="routineProduct">제품 선택</label><select id="routineProduct"><option value="">제품을 선택하세요</option></select></div>
         <button class="btn" id="addRoutineBtn" type="button">루틴에 추가</button>
       </div>
+      <div class="actions"><input id="periodName" placeholder="새 루틴 이름 (예: 생리 기간 아침)"><button class="btn secondary" id="addPeriodBtn" type="button">+ 루틴 추가</button></div>
       <div id="routineStatus" class="status"></div>
     </div>
-    <div class="grid">
+    <div class="grid" id="routineGrid">
       <div class="item"><h3>아침 루틴</h3><div id="morningRoutine" class="routine-list"></div></div>
       <div class="item"><h3>저녁 루틴</h3><div id="eveningRoutine" class="routine-list"></div></div>
     </div>
@@ -633,6 +634,7 @@ function clearEditMode() {
 
 
 async function refreshRoutine() {
+  await loadPeriods();
   const [products, routines] = await Promise.all([getAll("products"), getAll("routines")]);
   const select = document.getElementById("routineProduct");
   const current = select.value;
@@ -640,7 +642,8 @@ async function refreshRoutine() {
   for (const p of products) select.add(new Option([p.brand,p.name].filter(Boolean).join(" · "), p.id));
   if (products.some(p=>p.id===current)) select.value=current;
 
-  for (const [period, targetId] of [["morning","morningRoutine"],["evening","eveningRoutine"]]) {
+  for (const [period] of PERIODS) {
+    const targetId = period+"Routine";
     const target = document.getElementById(targetId);
     target.replaceChildren();
     const rows = routines.filter(r=>r.period===period).sort((a,b)=>(a.order||0)-(b.order||0));
@@ -673,12 +676,52 @@ async function refreshRoutine() {
   renderHomeRoutinePreview(products,routines);
 }
 
+let PERIODS=[["morning","아침"],["evening","저녁"]];
+async function getCustomPeriods() {
+  return (await getAll("settings")).find(x=>x.key==="customPeriods")?.value||[];
+}
+async function loadPeriods() {
+  const custom=await getCustomPeriods();
+  PERIODS=[["morning","아침"],["evening","저녁"],...custom.map(c=>[c.id,c.name])];
+  const select=document.getElementById("routinePeriod"), current=select.value;
+  select.replaceChildren(...PERIODS.map(([id,name])=>new Option(name,id)));
+  if(PERIODS.some(p=>p[0]===current)) select.value=current;
+  document.querySelectorAll(".custom-period").forEach(x=>x.remove());
+  for(const {id,name} of custom) {
+    const card=document.createElement("div"); card.className="item custom-period";
+    const title=document.createElement("h3"); title.textContent=name+" 루틴";
+    const list=document.createElement("div"); list.id=id+"Routine"; list.className="routine-list";
+    const del=document.createElement("button"); del.type="button"; del.className="btn danger"; del.textContent="이 루틴 삭제"; del.style.marginTop="8px";
+    del.addEventListener("click",()=>deletePeriod(id,name));
+    card.append(title,list,del); document.getElementById("routineGrid").append(card);
+  }
+}
+async function addPeriod() {
+  const input=document.getElementById("periodName"), status=document.getElementById("routineStatus");
+  const name=input.value.trim();
+  if(!name) { status.textContent="새 루틴 이름을 먼저 입력해 주세요."; input.focus(); return; }
+  try {
+  if(PERIODS.some(p=>p[1]===name)) { status.textContent="같은 이름의 루틴이 있어요."; return; }
+  const id=uid("period");
+  await put("settings",{key:"customPeriods",value:[...await getCustomPeriods(),{id,name}]});
+  await refreshRoutine();
+  document.getElementById("routinePeriod").value=id;
+  input.value=""; status.textContent=name+" 루틴을 만들었어요.";
+  } catch(error) { status.textContent="루틴을 만들지 못했어요: "+error.message; }
+}
+async function deletePeriod(id,name) {
+  if(!confirm(`'${name}' 루틴을 삭제할까요? 등록한 화장품은 남아 있어요.`)) return;
+  for(const r of await getAll("routines")) if(r.period===id) await remove("routines",r.id);
+  await put("settings",{key:"customPeriods",value:(await getCustomPeriods()).filter(c=>c.id!==id)});
+  await refreshRoutine();
+}
+
 function renderHomeRoutinePreview(products,routines) {
   const host=document.getElementById("homeRoutinePreview");
   if(!host) return;
   host.replaceChildren();
   const heading=document.createElement("h3"); heading.textContent="오늘의 루틴"; host.append(heading);
-  for(const [period,label] of [["morning","아침"],["evening","저녁"]]) {
+  for(const [period,label] of PERIODS) {
     const rows=routines.filter(r=>r.period===period).sort((a,b)=>(a.order||0)-(b.order||0));
     const line=document.createElement("p"); line.className="muted";
     line.textContent=label+" · "+(rows.length?rows.map(r=>products.find(p=>p.id===r.productId)?.name||"삭제된 제품").join(" → "):"등록된 제품 없음");
@@ -714,7 +757,7 @@ async function moveRoutine(id,delta) {
 async function removeRoutine(id) {
   await remove("routines",id);
   const all=await getAll("routines");
-  for(const period of ["morning","evening"]) {
+  for(const period of PERIODS.map(p=>p[0])) {
     const group=all.filter(r=>r.period===period).sort((a,b)=>(a.order||0)-(b.order||0));
     for(let i=0;i<group.length;i++){group[i].order=i;await put("routines",group[i]);}
   }
@@ -725,13 +768,13 @@ async function runRoutineAnalysis() {
   const [products,routines,rules]=await Promise.all([getAll("products"),getAll("routines"),getAll("rules")]);
   const host=document.getElementById("analysisResults"); host.replaceChildren();
   let rendered=0;
-  for(const period of ["morning","evening"]) {
+  for(const period of PERIODS.map(p=>p[0])) {
     const ids=routines.filter(r=>r.period===period).sort((a,b)=>(a.order||0)-(b.order||0)).map(r=>r.productId);
     const chosen=ids.map(id=>products.find(p=>p.id===id)).filter(Boolean);
     if(!chosen.length) continue;
     rendered++;
     const section=document.createElement("section"); section.className="analysis-card";
-    const heading=document.createElement("h3"); heading.textContent=period==="morning"?"아침 루틴":"저녁 루틴"; section.append(heading);
+    const heading=document.createElement("h3"); heading.textContent=PERIODS.find(p=>p[0]===period)[1]+" 루틴"; section.append(heading);
     const missing=chosen.filter(p=>!p.inciText||!splitIngredientText(p.inciText).length);
     const counts=new Map();
     for(const p of chosen) for(const name of splitIngredientText(p.inciText||"").map(s=>s.trim()).filter(Boolean)) {
@@ -1339,6 +1382,7 @@ document.getElementById("productForm").addEventListener("submit",async event=>{
 });
 
 document.getElementById("addRoutineBtn").addEventListener("click",addRoutineItem);
+document.getElementById("addPeriodBtn").addEventListener("click",addPeriod);
 document.getElementById("runAnalysisBtn").addEventListener("click",runRoutineAnalysis);
 
 document.getElementById("clearEntryBtn").addEventListener("click",()=>{
@@ -1482,7 +1526,7 @@ document.getElementById("importFile").addEventListener("change",async event=>{
   const oldRoutine = refreshRoutine;
   refreshRoutine = async () => {
     const all = await getAll("routines");
-    for (const period of ["morning", "evening"]) {
+    for (const period of PERIODS.map(p=>p[0])) {
       const rows = all.filter(r => r.period === period).sort((a, b) => (a.order || 0) - (b.order || 0));
       for (let i = 0; i < rows.length; i++)
         if (rows[i].order !== i) { rows[i].order = i; await put("routines", rows[i]); }
